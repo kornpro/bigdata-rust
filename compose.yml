@@ -1,0 +1,20 @@
+services:
+  postgres:
+    image: postgres:18.1
+    environment:
+      POSTGRES_DB: bigdata
+      POSTGRES_USER: batch
+      POSTGRES_PASSWORD: ${BATCH_DB_PASSWORD:?Set BATCH_DB_PASSWORD in .env or your shell}
+    ports:
+      - "127.0.0.1:${BATCH_PG_PORT:-15491}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql
+      - ./db/schema.sql:/docker-entrypoint-initdb.d/01-events.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U batch -d bigdata"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+volumes:
+  pgdata:

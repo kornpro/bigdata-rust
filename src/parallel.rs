@@ -1,5 +1,5 @@
 use crate::error_sink::{PREVIEW_BYTES, Rejection};
-use crate::streaming::{Filter, Format, Input, InputRecord, Record, invalid};
+use crate::streaming::{Filter, Format, HEADER, Input, InputRecord, Record, invalid};
 use rayon::prelude::*;
 use serde::Serialize;
 use std::io::{self, Read};
@@ -69,38 +69,8 @@ impl Pipeline {
         mut write: impl FnMut(&Record) -> io::Result<()>,
         mut reject: impl FnMut(&Rejection) -> io::Result<()>,
     ) -> io::Result<Counts> {
-        let input = Input::new(source, format, self.options.max_record_bytes)?;
-        thread::scope(|scope| {
-            let (send, receive) = sync_channel(self.options.queue_capacity);
-            let reader = thread::Builder::new()
-                .name("record-reader".into())
-                .spawn_scoped(scope, move || produce(input, self.options.batch_size, send))?;
-            let result = self.consume(receive, filter, &mut write, &mut reject);
-            let read = reader
-                .join()
-                .map_err(|_| io::Error::other("record reader panicked"))?;
-            let counts = result?;
-            read?;
-            Ok(counts)
-        })
-    }
-
-    fn consume(
-        &self,
-        receive: Receiver<Vec<InputRecord>>,
-        filter: &Filter,
-        write: &mut impl FnMut(&Record) -> io::Result<()>,
-        reject: &mut impl FnMut(&Rejection) -> io::Result<()>,
-    ) -> io::Result<Counts> {
         let mut counts = Counts::default();
-        for batch in receive {
-            let outcomes: Vec<_> = self.pool.install(|| {
-                batch
-                    .into_par_iter()
-                    .with_min_len(64)
-                    .map(InputRecord::decode)
-                    .collect()
-            });
+        self.batches(source, format, HEADER, InputRecord::decode, |outcomes| {
             counts.read += outcomes.len() as u64;
             for outcome in outcomes {
                 match outcome {
@@ -115,8 +85,42 @@ impl Pipeline {
                     }
                 }
             }
-        }
+            Ok(())
+        })?;
         Ok(counts)
+    }
+
+    pub(crate) fn batches<R: Read + Send, T: Send>(
+        &self,
+        source: R,
+        format: Format,
+        header: [&str; 3],
+        decode: impl Fn(InputRecord) -> T + Sync,
+        mut write_batch: impl FnMut(Vec<T>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let input = Input::new(source, format, self.options.max_record_bytes, header)?;
+        thread::scope(|scope| {
+            let (send, receive): (SyncSender<_>, Receiver<_>) =
+                sync_channel(self.options.queue_capacity);
+            let reader = thread::Builder::new()
+                .name("record-reader".into())
+                .spawn_scoped(scope, move || produce(input, self.options.batch_size, send))?;
+            let result = receive.into_iter().try_for_each(|batch| {
+                let outcomes = self.pool.install(|| {
+                    batch
+                        .into_par_iter()
+                        .with_min_len(64)
+                        .map(&decode)
+                        .collect()
+                });
+                write_batch(outcomes)
+            });
+            let read = reader
+                .join()
+                .map_err(|_| io::Error::other("record reader panicked"))?;
+            result?;
+            read
+        })
     }
 }
 

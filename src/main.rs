@@ -1,6 +1,7 @@
 use bigdata_rust::error_sink::ErrorSink;
 use bigdata_rust::parallel::{Counts, Options, Pipeline};
 use bigdata_rust::partitioning::{PartitionWriter, ShardReport, Strategy, write_manifest};
+use bigdata_rust::postgres_sink::{InputSchema, LoadOptions, load};
 use bigdata_rust::streaming::{Filter, Format, RecordWriter, generate};
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
@@ -56,6 +57,25 @@ enum Command {
         #[arg(long, value_delimiter = ',')]
         boundaries: Vec<u64>,
     },
+    /// Load bounded chunks into PostgreSQL using COPY and durable ID deduplication
+    LoadPostgres {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long, value_enum)]
+        format: Format,
+        #[arg(long, value_enum, default_value = "rust")]
+        input_schema: InputSchema,
+        #[arg(long)]
+        errors: PathBuf,
+        #[arg(long, default_value_t = 8)]
+        partitions: i32,
+        #[arg(long, default_value_t = 3)]
+        retry_attempts: u8,
+        #[arg(long, env = "BIGDATA_PG_LOCK_TIMEOUT_MS", default_value_t = 5000)]
+        lock_timeout_ms: u32,
+        #[command(flatten)]
+        tuning: Tuning,
+    },
     /// Measure the pipeline with identical serialization and without disk output
     Benchmark {
         #[command(flatten)]
@@ -77,6 +97,12 @@ struct ReadArgs {
     min_amount: u64,
     #[arg(long)]
     key_prefix: Option<String>,
+    #[command(flatten)]
+    tuning: Tuning,
+}
+
+#[derive(Args)]
+struct Tuning {
     #[arg(long, env = "BIGDATA_THREADS", default_value_t = default_threads())]
     threads: usize,
     #[arg(long, env = "BIGDATA_BATCH_SIZE", default_value_t = 512)]
@@ -87,7 +113,7 @@ struct ReadArgs {
     max_record_bytes: usize,
 }
 
-impl ReadArgs {
+impl Tuning {
     fn pipeline(&self) -> io::Result<Pipeline> {
         Pipeline::new(Options {
             threads: self.threads,
@@ -96,7 +122,9 @@ impl ReadArgs {
             max_record_bytes: self.max_record_bytes,
         })
     }
+}
 
+impl ReadArgs {
     fn filter(&self) -> Filter {
         Filter {
             min_amount: self.min_amount,
@@ -194,6 +222,42 @@ fn execute(command: Command) -> io::Result<u8> {
             };
             partition(read, &output_dir, strategy)
         }
+        Command::LoadPostgres {
+            input,
+            format,
+            input_schema,
+            errors,
+            partitions,
+            retry_attempts,
+            lock_timeout_ms,
+            tuning,
+        } => {
+            let dsn = std::env::var("BIGDATA_PG_DSN")
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "set BIGDATA_PG_DSN"))?;
+            let pipeline = tuning.pipeline()?;
+            let source = File::open(input)?;
+            let start = Instant::now();
+            let mut sink = ErrorSink::new(File::create_new(errors)?);
+            let counts = load(
+                &pipeline,
+                source,
+                format,
+                &mut sink,
+                &dsn,
+                LoadOptions {
+                    schema: input_schema,
+                    partitions,
+                    lock_timeout_ms,
+                    retry_attempts,
+                },
+            )?;
+            let elapsed = start.elapsed().as_secs_f64();
+            print_json(&serde_json::json!({
+                "counts": counts, "elapsed_seconds": elapsed,
+                "rows_per_second": counts.total as f64 / elapsed.max(f64::EPSILON),
+            }))?;
+            Ok(completed_with(counts.rejected))
+        }
         Command::Benchmark { read, iterations } => benchmark(read, iterations),
     }
 }
@@ -207,7 +271,7 @@ fn process(read: ReadArgs, output: &Path, errors: &Path) -> io::Result<u8> {
             "output and errors must be distinct",
         ));
     }
-    let pipeline = read.pipeline()?;
+    let pipeline = read.tuning.pipeline()?;
     let source = File::open(&read.input)?;
     let start = Instant::now();
     let mut output = RecordWriter::new(File::create_new(output)?, read.output_format())?;
@@ -227,7 +291,7 @@ fn process(read: ReadArgs, output: &Path, errors: &Path) -> io::Result<u8> {
 }
 
 fn partition(read: ReadArgs, output_dir: &Path, strategy: Strategy) -> io::Result<u8> {
-    let pipeline = read.pipeline()?;
+    let pipeline = read.tuning.pipeline()?;
     let source = File::open(&read.input)?;
     let start = Instant::now();
     let format = read.output_format();
@@ -255,7 +319,7 @@ fn partition(read: ReadArgs, output_dir: &Path, strategy: Strategy) -> io::Resul
 }
 
 fn benchmark(read: ReadArgs, iterations: u8) -> io::Result<u8> {
-    let pipeline = read.pipeline()?;
+    let pipeline = read.tuning.pipeline()?;
     let filter = read.filter();
     let mut runs = Vec::with_capacity(usize::from(iterations));
     for _ in 0..iterations {
@@ -283,7 +347,7 @@ fn benchmark(read: ReadArgs, iterations: u8) -> io::Result<u8> {
             .unwrap_or_default(),
     );
     print_json(&serde_json::json!({
-        "threads": read.threads,
+        "threads": read.tuning.threads,
         "output_format": read.output_format(),
         "output_destination": "discard",
         "median_rows_per_second": median,

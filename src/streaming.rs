@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 
 const BUFFER_SIZE: usize = 64 * 1024;
-const HEADER: [&str; 3] = ["id", "key", "amount_minor"];
+pub(crate) const HEADER: [&str; 3] = ["id", "key", "amount_minor"];
 
 #[derive(Clone, Copy, Debug, Serialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -63,12 +63,32 @@ enum Payload {
 
 impl InputRecord {
     pub(crate) fn decode(self) -> Result<Record, Rejection> {
+        self.decode_native(Ok)
+    }
+
+    pub(crate) fn decode_native<T>(
+        self,
+        convert: impl FnOnce(Record) -> Result<T, &'static str>,
+    ) -> Result<T, Rejection> {
+        self.decode_with(
+            |bytes| serde_json::from_slice(bytes).map_err(|_| "INVALID_JSON"),
+            csv_record,
+            |record| validate(record).and_then(convert),
+        )
+    }
+
+    pub(crate) fn decode_with<T, U>(
+        self,
+        json: impl FnOnce(&[u8]) -> Result<T, &'static str>,
+        csv: impl FnOnce([&str; 3]) -> Result<T, &'static str>,
+        convert: impl FnOnce(T) -> Result<U, &'static str>,
+    ) -> Result<U, Rejection> {
         let decoded = match &self.data {
-            Payload::Json => serde_json::from_slice(&self.preview).map_err(|_| "INVALID_JSON"),
-            Payload::Csv { fields, ends } => csv_record(fields, ends),
+            Payload::Json => json(&self.preview),
+            Payload::Csv { fields, ends } => csv_fields(fields, ends).and_then(csv),
             Payload::Rejected(reason) => Err(*reason),
         };
-        decoded.and_then(validate).map_err(|reason| {
+        decoded.and_then(convert).map_err(|reason| {
             let bytes = &self.preview[..self.preview.len().min(PREVIEW_BYTES)];
             Rejection {
                 line: self.line,
@@ -90,8 +110,7 @@ fn csv_fields<'a>(fields: &'a [u8], ends: &[usize; 3]) -> Result<[&'a str; 3], &
     Ok([id?, key?, amount?])
 }
 
-fn csv_record(fields: &[u8], ends: &[usize; 3]) -> Result<Record, &'static str> {
-    let [id, key, amount] = csv_fields(fields, ends)?;
+fn csv_record([id, key, amount]: [&str; 3]) -> Result<Record, &'static str> {
     Ok(Record {
         id: id.trim().parse().map_err(|_| "INVALID_ID")?,
         key: key.to_owned(),
@@ -124,7 +143,12 @@ pub(crate) struct Input<R> {
 }
 
 impl<R: Read> Input<R> {
-    pub(crate) fn new(source: R, format: Format, max_bytes: usize) -> io::Result<Self> {
+    pub(crate) fn new(
+        source: R,
+        format: Format,
+        max_bytes: usize,
+        expected_header: [&str; 3],
+    ) -> io::Result<Self> {
         let mut input = Self {
             reader: BufReader::with_capacity(BUFFER_SIZE, source),
             // Counting LF here keeps CRLF and newlines in quoted CSV fields consistent.
@@ -142,8 +166,11 @@ impl<R: Read> Input<R> {
             };
             let mut values = csv_fields(&fields, &ends).map_err(invalid)?;
             values[2] = values[2].trim_end_matches('\r');
-            if values != HEADER {
-                return Err(invalid("CSV header must be id,key,amount_minor"));
+            if values != expected_header {
+                return Err(invalid(format!(
+                    "CSV header must be {}",
+                    expected_header.join(",")
+                )));
             }
         }
         Ok(input)
