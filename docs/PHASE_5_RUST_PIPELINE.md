@@ -26,10 +26,10 @@ cat > "$work/source.ndjson" <<'DATA'
 {broken}
 {"id":3,"key":"Other","amount_minor":2400}
 DATA
-status=0
+exit_code=0
 "$bin" process --format ndjson --input "$work/source.ndjson" --output-format csv \
-  --output "$work/valid.csv" --errors "$work/rejected.ndjson" || status=$?
-test "$status" -eq 2
+  --output "$work/valid.csv" --errors "$work/rejected.ndjson" || exit_code=$?
+test "$exit_code" -eq 2
 cat "$work/valid.csv" "$work/rejected.ndjson"
 ```
 
