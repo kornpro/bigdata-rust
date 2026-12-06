@@ -1,0 +1,29 @@
+name: Rust data processing
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - run: cargo +stable fmt --all -- --check
+      - run: cargo +stable clippy --locked --all-targets -- -D warnings
+      - run: cargo +stable test --locked
+      - run: cargo +stable build --release --locked
+      - name: Run the release CLI
+        run: |
+          mkdir smoke
+          target/release/bigdata-rust generate --format csv --count 100 --output smoke/input.csv
+          target/release/bigdata-rust process --format csv --input smoke/input.csv --output smoke/out.csv --errors smoke/errors.ndjson
+          test "$(wc -l < smoke/out.csv)" -eq 101
+          target/release/bigdata-rust partition --format csv --input smoke/input.csv --shards 4 --output-dir smoke/parts
+          target/release/bigdata-rust benchmark --format csv --input smoke/input.csv --iterations 1
